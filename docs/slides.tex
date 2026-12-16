@@ -1,0 +1,440 @@
+% Paxos project: presentation (5 minutes, then questions).
+% Build:  cd docs && latexmk -pdf slides.tex
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{tgheros}  % clean sans-serif body font
+\usepackage{booktabs,tabularx,colortbl}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{microtype}
+\DisableLigatures[-]{family=tt*}
+
+% ---- fill in -------------------------------------------------------------
+\newcommand{\groupmembers}{Mohammad Javad Amin}
+% --------------------------------------------------------------------------
+
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\definecolor{main}{RGB}{28,62,120}
+\definecolor{soft}{RGB}{232,238,248}
+\definecolor{warm}{RGB}{176,84,20}
+\definecolor{ink}{RGB}{38,42,52}
+\definecolor{slate}{RGB}{88,100,122}
+\setbeamercolor{normal text}{fg=ink}
+\setbeamercolor{structure}{fg=main}
+\setbeamercolor{alerted text}{fg=warm}
+\setbeamercolor{frametitle}{fg=white,bg=main}
+\setbeamercolor{footline}{fg=slate}
+\setbeamercolor{accentbar}{bg=warm}
+\setbeamerfont{frametitle}{series=\bfseries,size=\large}
+\setbeamerfont{footline}{size=\tiny}
+\setbeamertemplate{itemize items}[circle]
+\setbeamertemplate{enumerate items}[circle]
+
+% Frame title: a full-width colored bar with a thin orange accent line.
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip
+  \begin{beamercolorbox}[wd=\paperwidth,leftskip=0.7cm,rightskip=0.7cm]{frametitle}
+    \vskip0.22cm\usebeamerfont{frametitle}\strut\insertframetitle\strut\vskip0.16cm
+  \end{beamercolorbox}%
+  \nointerlineskip
+  \begin{beamercolorbox}[wd=\paperwidth,ht=1.4pt,dp=0pt]{accentbar}\end{beamercolorbox}%
+  \vskip0.1cm
+}
+
+% Footline: author and title on the left, frame number on the right.
+\setbeamertemplate{footline}{%
+  \leavevmode
+  \begin{beamercolorbox}[wd=\paperwidth,ht=2.6ex,dp=1.3ex,leftskip=0.7cm,rightskip=0.7cm]{footline}
+    \usebeamerfont{footline}\insertshortauthor\quad\textcolor{main!40}{|}\quad\insertshorttitle
+    \hfill\textcolor{main}{\textbf{\insertframenumber}}
+  \end{beamercolorbox}}
+
+% Title page: a colored band with the title, author below.
+\setbeamertemplate{title page}{%
+  \begin{tikzpicture}[remember picture,overlay]
+    \fill[main] (current page.north west) rectangle ([yshift=-0.6\paperheight]current page.north east);
+    \fill[warm] ([yshift=-0.6\paperheight]current page.north west) rectangle ([yshift=-0.6\paperheight-2.5pt]current page.north east);
+    \node[anchor=south west, text width=0.85\paperwidth, align=left, inner sep=0pt]
+      (t) at ([xshift=1.1cm,yshift=-0.6\paperheight+2.0cm]current page.north west)
+      {\color{white}\fontsize{28}{32}\selectfont\bfseries\inserttitle};
+    \node[anchor=north west, text width=0.85\paperwidth, align=left, inner sep=0pt]
+      at ([yshift=-0.35cm]t.south west) {\color{soft}\large\insertsubtitle};
+    \node[anchor=north west, align=left, inner sep=0pt]
+      at ([xshift=1.1cm,yshift=-0.6\paperheight-0.9cm]current page.north west)
+      {\color{main}\Large\bfseries\insertauthor\\[6pt]\color{slate}\normalsize\insertinstitute};
+  \end{tikzpicture}}
+
+% Tables: soft header row, colored rules.
+\arrayrulecolor{main!55}
+\setlength{\aboverulesep}{0pt}
+\setlength{\belowrulesep}{0pt}
+\setlength{\extrarowheight}{1pt}
+\newcommand{\hdr}{\rowcolor{soft}}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+\title[Atomic Broadcast with Paxos]{Atomic Broadcast with Paxos}
+\subtitle{From Synod to MultiPaxos with a leader, three optimizations and lost messages}
+\author[M.\,J. Amin]{\groupmembers}
+\institute{Distributed Algorithms, USI, Autumn 2026}
+\date{}
+
+\begin{document}
+
+\begin{frame}[plain]
+\titlepage
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{The big picture}
+\centering
+\vspace{4pt}
+\begin{tikzpicture}[
+  box/.style={draw=main, fill=soft, rounded corners=2pt, minimum width=2.5cm, minimum height=0.95cm, align=center, font=\small},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, main},
+  back/.style={-{Stealth[length=2.2mm]}, thick, warm, dashed},
+  lab/.style={font=\scriptsize, fill=white, inner sep=1.5pt}]
+  \node[box] (c) {Clients\\[-2pt]{\scriptsize send requests}};
+  \node[box, right=1.9cm of c] (p) {Proposers\\[-2pt]{\scriptsize one is the leader}};
+  \node[box, right=1.9cm of p] (a) {Acceptors\\[-2pt]{\scriptsize promise, accept}};
+  \node[box, below=1.2cm of p] (l) {Learners\\[-2pt]{\scriptsize and clients}};
+  \draw[arr] (c) -- node[lab, above]{REQUEST} (p);
+  \draw[arr] ([yshift=5pt]p.east) -- node[lab, above]{1A, 2A} ([yshift=5pt]a.west);
+  \draw[arr] ([yshift=-5pt]a.west) -- node[lab, below]{1B, 2B} ([yshift=-5pt]p.east);
+  \draw[arr] ([xshift=-6pt]p.south) -- node[lab, left]{DECISION} ([xshift=-6pt]l.north);
+  \draw[back] ([xshift=6pt]l.north) -- node[lab, right]{CATCHUP} ([xshift=6pt]p.south);
+  \path (p) edge[arr, dashed, loop above, looseness=5] node[lab, above]{Heartbeat} (p);
+\end{tikzpicture}
+
+\vspace{4pt}
+\small
+\begin{itemize}
+  \item \textbf{Goal:} every learner learns every request exactly once, in the same order.
+  \item \textbf{One Synod per instance.} An instance is one position in the sequence; the leader decides them one at a time.
+  \item \textbf{Each role is one loop:} wait for a message, react. Four files in \code{src/}, about 650 lines.
+  \item \textbf{Timers only repeat things} (retry, heartbeat, catch-up, resend). They never decide.
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Messages}
+\small
+\begin{tabularx}{\linewidth}{@{}llL@{}}
+\toprule
+\hdr Message & From $\rightarrow$ to & Fields \\
+\midrule
+\code{REQUEST} & client $\rightarrow$ all proposers & \code{id} = \code{[client, seq]}, \code{value} \\
+\code{1A} & leader $\rightarrow$ acceptors & \code{inst}, \code{c_rnd} \\
+\code{1B} & acceptor $\rightarrow$ leader & \code{inst}, \code{rnd}, \code{v_rnd}, \code{v_val} \\
+\code{2A} & leader $\rightarrow$ acceptors & \code{inst}, \code{c_rnd}, \code{c_val} \\
+\code{2B} & acceptor $\rightarrow$ leader \textcolor{warm}{(and learners)} & \code{inst}, \code{v_rnd}, \code{v_val} \\
+\code{DECISION} & leader $\rightarrow$ learners, then proposers & \code{inst}, \code{batch} (list of requests) \\
+\code{Heartbeat} & proposer $\rightarrow$ all proposers & \code{Sender} \\
+\midrule
+\textcolor{warm}{\code{1A_all}} & leader $\rightarrow$ acceptors & from \code{inst} on, \code{c_rnd} \\
+\textcolor{warm}{\code{1B_all}} & acceptor $\rightarrow$ leader & \code{rnd}, list of \code{[inst, v_rnd, v_val]}, \code{upto} \\
+\midrule
+\code{CATCHUP} & learner or proposer $\rightarrow$ proposers & \code{from}, \code{to}; answered with DECISIONs \\
+\bottomrule
+\end{tabularx}
+
+\vspace{3pt}
+{\footnotesize \textcolor{warm}{Orange}: only with an optimization flag. A round is \code{[k, proposer_id]}. A value (\code{c_val}, \code{v_val}, \code{batch}) is always a list of requests. No NACK: a rejected message is ignored.}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Milestones 1--3: what I added}
+\small
+\begin{tabularx}{\linewidth}{@{}p{2.6cm}L@{}}
+\toprule
+\hdr Milestone & What I added (functions) \\
+\midrule
+1. Synod & Acceptor: promise with \code{>}, accept with \code{>=}. \newline
+           Proposer: adopt the value with the highest \code{v_rnd}, keep my own round. \newline
+           A deadline with a random part, then retry. \\[4pt]
+2. MultiPaxos & \code{inst} in every message; acceptor state per instance. \newline
+           Proposer: a queue, \code{start_instance()}, \code{decided()}. \newline
+           Learner: a waiting room; known ids are skipped. \newline
+           DECISION: learners first, then proposers. \\[4pt]
+3. Leader & Heartbeat every 50~ms. \newline
+           \code{leader_election()}: the lowest id heard in the last 200~ms. \newline
+           Two timers at the top of the loop; \code{recv} always with a timeout. \\
+\bottomrule
+\end{tabularx}
+
+\vspace{8pt}
+\colorbox{soft}{\parbox{\dimexpr\linewidth-2\fboxsep}{\small \textbf{\textcolor{main}{Safety never depends on the leader:}} two leaders can only make each other retry.}}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Milestones 4--5: from 6 to 3 message delays}
+\centering
+\begin{tikzpicture}[x=1.56cm, y=0.7cm,
+  m/.style={draw=main, fill=soft, minimum width=1.48cm, minimum height=0.45cm, font=\scriptsize, inner sep=0pt},
+  gone/.style={draw=black!25, fill=black!4, text=black!35, minimum width=1.48cm, minimum height=0.45cm, font=\scriptsize, inner sep=0pt}]
+  \node[anchor=east, font=\small] at (-0.6, 3) {no flag};
+  \foreach \i/\t in {0/REQUEST,1/1A,2/1B,3/2A,4/2B,5/DECISION} \node[m] at (\i,3) {\t};
+  \node[anchor=west, font=\small\bfseries, text=main] at (5.7,3) {6.06 $d$};
+
+  \node[anchor=east, font=\small] at (-0.6, 2) {\texttt{2b-to-learners}};
+  \foreach \i/\t in {0/REQUEST,1/1A,2/1B,3/2A,4/2B} \node[m] at (\i,2) {\t};
+  \node[gone] at (5,2) {DECISION};
+  \node[anchor=west, font=\small\bfseries, text=main] at (5.7,2) {5.05 $d$};
+
+  \node[anchor=east, font=\small] at (-0.6, 1) {\texttt{phase1-ahead}};
+  \node[m] at (0,1) {REQUEST};
+  \node[gone] at (1,1) {1A}; \node[gone] at (2,1) {1B};
+  \foreach \i/\t in {3/2A,4/2B,5/DECISION} \node[m] at (\i,1) {\t};
+  \node[anchor=west, font=\small\bfseries, text=main] at (5.7,1) {4.04 $d$};
+
+  \node[anchor=east, font=\small] at (-0.6, 0) {all three};
+  \node[m] at (0,0) {REQUEST};
+  \node[gone] at (1,0) {1A}; \node[gone] at (2,0) {1B};
+  \node[m] at (3,0) {2A}; \node[m] at (4,0) {2B};
+  \node[gone] at (5,0) {DECISION};
+  \node[anchor=west, font=\small\bfseries, text=main] at (5.7,0) {3.03 $d$};
+\end{tikzpicture}
+
+\vspace{2pt}
+\footnotesize
+\begin{itemize}
+  \item \textbf{\texttt{2b-to-learners}:} acceptors send the 2B to the learners. The learner's \code{votes}: a set of acceptors per (instance, round); a majority means decided.
+  \item \textbf{\texttt{phase1-ahead}:} \code{start_phase1()} runs Phase 1 once for all instances; the acceptor keeps one promise, \code{all_rnd}. The leader merges the reports with the Synod rule, per instance.
+  \item \textbf{\texttt{batching}:} \code{next_batch()} takes all the waiting requests, without waiting for more, up to one packet.
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Bonus: lost messages and a late learner}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}p{3.5cm}Lp{3.7cm}@{}}
+\toprule
+\hdr What is lost & What I added & Where \\
+\midrule
+1A, 1B, 2A, 2B & nothing new: the leader's deadline and retry & Milestone 1 \\
+REQUEST & the client sends again what is still pending after 0.2~s & \code{Client.tick()} \\
+DECISION to a learner; all of them, for a late learner & every 0.1~s a learner that is stuck asks: CATCHUP. A proposer answers with DECISIONs from its \code{log}. & \code{Learner.tick()}; proposer, branch \code{CATCHUP} \\
+DECISION to a follower & proposers ask each other the same way (\code{inst < top}) & top of the proposer's loop \\
+an instance nobody alive knows & the idle leader runs it again: Phase 1 finds the value, or the empty list fills the hole & top of the proposer's loop \\
+\bottomrule
+\end{tabularx}
+
+\vspace{3pt}
+\small
+\begin{itemize}
+  \item \textbf{Safe:} an answer comes only from the \code{log} of real decisions; a hole is filled by a normal Paxos instance. Timers only repeat.
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{The big decisions I made}
+\small
+\vspace*{-4pt}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{3.4cm}L@{}}
+\toprule
+\hdr My choice & Instead of & Why, and what it costs \\
+\midrule
+No NACK: timeout and random backoff & acceptors answer ``no'' & simpler; a timer is needed anyway. A higher round is found slowly. \\
+One instance at a time & pipelining & simple order. Throughput is fixed by the round trip. \\
+Leader = lowest id alive & an election with votes & no extra protocol; safety does not need it. \\
+A value is always a list & two formats & one code path for all 8 flag combinations. \\
+A batch never waits & a batching timer & a lone request still takes 3~$d$. \\
+One packet per message (1300 bytes) & up to 64~KB & big messages were lost in bursts. Cost: about 690 values/s. \\
+The learner asks (CATCHUP) & resend until acknowledged & no acks; also serves the late learner. \\
+The client resends & proposers acknowledge & the client already knows what is pending. \\
+\bottomrule
+\end{tabularx}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Performance: latency against throughput}
+\centering
+\IfFileExists{figures/sweep.pdf}{%
+  \includegraphics[height=0.46\textheight]{figures/sweep.pdf}
+}{%
+  \fbox{\parbox[c][0.5\textheight][c]{0.7\linewidth}{\centering
+    \textbf{Plot to add:} \code{docs/figures/sweep.pdf}\\[4pt]
+    five sweeps on the same network: no flag, each flag alone, all three}}
+}
+
+\small
+\begin{itemize}
+  \item \textbf{Without batching: vertical lines.} One instance at a time, one request per instance: 46 values/s, or 87 with \texttt{phase1-ahead}. A bigger window only adds waiting.
+  \item \textbf{With batching: a knee, then a wall.} More waiting requests means fuller batches: about nine times the throughput at almost the same latency. The wall comes when batches are full (13 requests, one packet).
+  \item \textbf{All three:} 4.4~$d$ and up to 684 values/s, 15 times the throughput without flags.
+\end{itemize}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}{Results and limits}
+\small
+\begin{columns}[T]
+\begin{column}{0.5\linewidth}
+\textbf{Tests (at least 3 runs each, all passed)}
+
+\vspace{3pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\hdr Milestone & Tests \\
+\midrule
+Synod & 2 of 2 \\
+MultiPaxos & 4 of 4 \\
+Leader election & 6 of 6 \\
+Optimizations, checkpoint & 13 of 13 \\
+Optimizations, final & 18 of 18 \\
+Bonus (loss, late learner) & 21 of 21 \\
+\bottomrule
+\end{tabular}
+
+\vspace{5pt}
+Plus 17 harder tests of my own (5\% loss, long runs, every pair of flags).
+
+Longest time without learning after a crash: \textbf{0.40~s} in the official tests (limit: 1~s).
+\end{column}
+\begin{column}{0.47\linewidth}
+\textbf{Limits I know}
+\begin{itemize}
+  \item No NACK: a new leader finds a higher round only by timeouts.
+  \item One instance at a time; a batch is at most one packet (13 requests).
+  \item A fixed timer (50--100~ms): at 50~ms per hop nothing is decided.
+  \item State is never deleted (the log too).
+\end{itemize}
+\end{column}
+\end{columns}
+\end{frame}
+
+% ---------------------------------------------------------------------
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+  \fill[main] (current page.south west) rectangle (current page.north east);
+  \node[text=white, font=\fontsize{40}{46}\selectfont\bfseries] at ([yshift=0.75cm]current page.center) {Thank you};
+  \fill[warm] ([xshift=-1.6cm,yshift=-0.25cm]current page.center) rectangle ([xshift=1.6cm,yshift=-0.32cm]current page.center);
+  \node[text=soft, font=\Large] at ([yshift=-1.05cm]current page.center) {Questions?};
+  \node[text=main!30, font=\small] at ([yshift=-2.7cm]current page.center) {\groupmembers\quad|\quad Distributed Algorithms, USI, Autumn 2026};
+\end{tikzpicture}
+\end{frame}
+
+% =====================================================================
+\appendix
+% Backup slides: a darker title bar sets them apart.
+\setbeamercolor{frametitle}{fg=white,bg=slate}
+\begin{frame}{Backup: why Paxos is safe}
+\small
+\begin{enumerate}
+  \item Value $v$ is decided in round $r$: a majority $Q$ accepted $(r, v)$.
+  \item A later round $r' > r$ needs promises (1Bs) from a majority $Q'$.
+  \item $Q$ and $Q'$ share at least one acceptor $a$.
+  \item $a$ accepted $(r, v)$ before promising $r'$; after the promise it would ignore round $r$. So its 1B reports $v$.
+  \item The proposer takes the value with the highest \code{v_rnd}. It is $v$: every round between $r$ and $r'$ followed the same rule.
+  \item So every later round proposes $v$. No other value can be decided.
+\end{enumerate}
+\vspace{4pt}
+Nothing here uses time or the number of proposers.
+\end{frame}
+
+\begin{frame}{Backup: leader crash and two leaders}
+\small
+\begin{itemize}
+  \item \textbf{Crash:} after 200~ms without heartbeats, the next lowest id leads. It works on its lowest undecided instance; Phase 1 reports any value the old leader left, and it adopts it.
+  \item \textbf{Followers are ready:} they receive every REQUEST and every DECISION, so their queue and \code{inst} are up to date. A follower that missed a DECISION asks the others (CATCHUP).
+  \item \textbf{A frozen leader wakes up:} for one pass it still believes it leads (it has heard nobody, not even itself) and may send one old 1A. Then the waiting heartbeats make it a follower while it catches up; with its own new heartbeat it leads again, with a new Phase 1.
+  \item \textbf{Two leaders at once:} each instance is a full Synod. They can only make each other retry.
+  \item \textbf{With \texttt{phase1-ahead}:} a new \code{1A_all} raises \code{all_rnd}; the acceptors then refuse the old leader's 2As.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: how a learner counts 2Bs}
+\small
+\code{votes[(inst, round)]} = the set of acceptors that sent a 2B for that instance and round.
+\begin{itemize}
+  \item \textbf{Per round:} decided means a majority in \emph{one} round. 2Bs of different rounds can carry different values.
+  \item \textbf{A set:} the network duplicates messages; one acceptor must count once. Otherwise a learner could learn a value that was not decided.
+  \item \textbf{\code{== majority}:} the decision goes into the waiting room exactly once.
+  \item Then the same path as a DECISION: \code{deliver()} learns the ready instances in order.
+  \item The acceptor sends to the learners \emph{before} it replies to the proposer.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: why one Phase 1 covers all instances}
+\small
+\begin{itemize}
+  \item \code{1A_all(r, from i)}: an acceptor promises round $r$ for every instance $\geq i$ and reports all values it accepted there, in \textbf{one} \code{1B_all}.
+  \item An empty report still means ``I promise''.
+  \item The leader merges the reports of a majority: for each instance, the value with the highest \code{v_rnd}. It \textbf{must} propose that value there.
+  \item In the other instances nothing was accepted by that majority: the leader may propose its own request.
+  \item A 2A is accepted only if its round $\geq$ \code{max(all_rnd, rnd[inst])}.
+  \item A retry, or leading again, needs a new Phase 1 with a higher round.
+  \item The report must fit in one message: it can stop early and say \code{upto} which instance it is complete. Beyond that, the leader runs a new Phase 1.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: batching}
+\small
+\begin{itemize}\addtolength{\itemsep}{-1.5pt}
+  \item A value is always a list of requests: one without the flag, several with it. One code path for every combination of flags.
+  \item \code{next_batch()}: the requests of the queue in arrival order, up to 1300 bytes, at least one. A retry sends the same value; with \texttt{phase1-ahead}, the reported value or a new batch.
+  \item \textbf{No waiting:} a lone request goes out at once (3.03~$d$). Batches form because requests arrive while an instance is in flight.
+  \item \textbf{Order:} learners learn instances in order, and the requests of an instance in the order of the list.
+  \item \textbf{Why 1300 bytes:} one packet per message. With 4000-byte values, 3 to 5 requests of 600 never arrived. Found later: the VM's input queue overflows on bursts, not the links. Cost: about 690 values/s; 8000 bytes gave about 1000.
+  \item \textbf{A bug found by a longer run:} a frozen leader asked for everything accepted since; the reply passed 64~KB and all acceptors crashed. Now the report is limited (\code{upto}).
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: catch-up, step by step}
+\small
+\begin{enumerate}\addtolength{\itemsep}{-1.5pt}
+  \item Every 0.1~s the learner runs \code{tick()}. If \code{next_instance} did not move since the last tick, or decisions wait behind a gap, it sends \code{CATCHUP(from, to)} to all proposers.
+  \item With a gap: \code{to} = the instance before the first one that waits. Without: \code{to = None}, ``from here on''.
+  \item A proposer answers from its \code{log}: one DECISION per instance, at most 30. What it does not know, it does not answer.
+  \item The learner handles the answers with the code it already has: waiting room, \code{deliver()}.
+\end{enumerate}
+\begin{itemize}
+  \item \textbf{Why ask without a gap:} the last DECISION of a run can be the lost one; a late learner has seen nothing.
+  \item \textbf{The client} is a learner: its \code{tick()} calls the learner's, then resends each request in \code{self.pending} older than 0.2~s. A proposer ignores a request it has in its queue or in \code{decided_ids}.
+  \item \textbf{Timers never decide:} they only choose when to ask or send again.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: a hole, and the empty list}
+\small
+\begin{itemize}
+  \item \code{top} = the highest instance a proposer knows is decided. \code{inst < top} means: a later instance is decided, mine is not known. A DECISION was lost.
+  \item First it asks the other proposers (CATCHUP on the heartbeat timer).
+  \item If it is the leader and idle, it also \textbf{runs that instance}, even with an empty queue.
+  \begin{itemize}
+    \item Phase 1 reports any value accepted there, even by one acceptor: the leader adopts the one with the highest round and decides it.
+    \item If no acceptor of the majority accepted anything, it proposes its next batch. With an empty queue that is \code{[]}.
+  \end{itemize}
+  \item The empty list decides no request: \code{deliver()} loops over nothing and moves to the next instance.
+  \item It cannot replace a decided value: it is proposed only when the Phase 1 majority reports nothing.
+  \item With \texttt{phase1-ahead}: beyond \code{horizon} the leader runs a new Phase 1, also with an empty queue.
+\end{itemize}
+\end{frame}
+
+\begin{frame}{Backup: every function}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}p{4.6cm}L@{}}
+\toprule
+\hdr Function & What it does \\
+\midrule
+\code{Acceptor.run()} & branches \code{1A} (promise), \code{1A_all} (promise for all instances, report), \code{2A} (accept) \\
+\code{Learner.deliver()} & learns every instance that is ready, in order; the only place that learns \\
+\code{Learner.tick()} & every 0.1~s: if stuck, CATCHUP to the proposers \\
+\code{Learner.run()} & branches \code{DECISION} and \code{2B} (count votes) \\
+\code{Client.submit()}, \code{tick()} & send a REQUEST and note the time; resend what is still pending \\
+\code{Proposer.start_round()} & a higher round for this instance: 1A \\
+\code{Proposer.start_phase1()} & \texttt{phase1-ahead}: a higher round for all instances: \code{1A_all} \\
+\code{Proposer.next_batch()} & the value to propose: one request, or all that fit in one packet \\
+\code{Proposer.start_instance()} & start the current instance: adopted value or a new batch \\
+\code{Proposer.decided()} & remember a decision, clean the queue, move to the next instance \\
+\code{Proposer.leader_election()} & I lead if my id is the lowest one alive \\
+\code{Proposer.run()} & timers at the top; branches \code{REQUEST}, \code{1B_all}, \code{1B}, \code{2B}, \code{DECISION}, \code{CATCHUP}, \code{Heartbeat} \\
+\bottomrule
+\end{tabularx}
+\end{frame}
+
+\end{document}

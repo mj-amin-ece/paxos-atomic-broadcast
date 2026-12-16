@@ -1,0 +1,19 @@
+# macOS and Python
+.DS_Store
+__pycache__/
+.venv/
+
+# output of runs, sweeps and tests: each one makes a new folder
+logs/
+
+# LaTeX build files (the .tex sources and the PDFs are kept)
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.toc
+docs/*.nav
+docs/*.snm
+docs/*.vrb
+docs/*.fls
+docs/*.fdb_latexmk
+docs/*.synctex.gz

@@ -1,0 +1,260 @@
+% Paxos project: final report in IEEE conference format.
+% Build:  cd docs && latexmk -pdf paper.tex
+%
+% STATE: describes the final code, bonus included (4 December 2026).
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{microtype}
+\DisableLigatures[-]{family=tt*}
+
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\twoB}{\code{2b-to-learners}}
+\newcommand{\pone}{\code{phase1-ahead}}
+
+\begin{document}
+
+\title{Atomic Broadcast with Paxos:\\ From Synod to an Optimized, Loss-Tolerant MultiPaxos}
+
+\author{\IEEEauthorblockN{Mohammad Javad Amin}
+\IEEEauthorblockA{Distributed Algorithms, Autumn 2026\\
+Universit\`a della Svizzera italiana (USI), Lugano, Switzerland}}
+
+\maketitle
+
+\begin{abstract}
+We describe the design, implementation and evaluation of an atomic broadcast protocol built on Paxos. The system was developed in steps: single-value consensus (Synod), a sequence of consensus instances (MultiPaxos), a heartbeat-based leader election, three optimizations, each behind its own flag, and recovery from lost messages. Clients, proposers, acceptors and learners communicate over UDP on a simulated network that delays, reorders, duplicates and loses messages. With no optimization, a value needs six message delays from request to delivery; sending acceptor votes directly to the learners reduces this to five, executing Phase~1 ahead of time reduces it to four, and both together to three. Batching lets one instance decide several requests and raises the throughput from 49 to 755 requests per second in our reference setting, without adding latency. Lost requests are retransmitted by the clients, and learners, including one that starts late, pull missing decisions from the proposers. All correctness tests pass, including crashes of acceptors and of successive leaders with 2\% message loss, with a longest interruption of 0.40~s. We also report three defects that only stress tests revealed: fragmented messages were lost when bursts overflowed the input queue of the virtual machine's kernel, an unbounded Phase~1 reply could exceed the size of a datagram, and a first loss-recovery design met the recovery bound with almost no margin.
+\end{abstract}
+
+\begin{IEEEkeywords}
+atomic broadcast, consensus, Paxos, leader election, state machine replication
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+Atomic broadcast lets a set of processes deliver the same messages in the same order, and is the basis of state machine replication~\cite{defago2004}. It is equivalent to solving consensus repeatedly, which is impossible in a purely asynchronous system with crashes~\cite{flp1985}. Paxos~\cite{lamport1998,lamport2001} avoids the impossibility by separating the two concerns: safety holds under any timing, and progress needs only eventual stability, for example a leader that is eventually unique~\cite{chandra1996}.
+
+This report presents an implementation of atomic broadcast with Paxos, written in Python on top of a small provided framework. The contributions are:
+\begin{itemize}
+  \item a description of the protocol as built: its messages, the state of each role, and the reasons for each design decision (Sections~\ref{sec:model}--\ref{sec:loss});
+  \item an evaluation of correctness under crashes and of latency in message delays (Section~\ref{sec:eval});
+  \item an analysis of what bounds the throughput, and of three defects found only by stress tests (Sections~\ref{sec:opt}--\ref{sec:limits}).
+\end{itemize}
+
+% =====================================================================
+\section{System Model and Problem}\label{sec:model}
+The system has four roles. \emph{Clients} submit requests and learn the decided ones. \emph{Proposers} run the consensus rounds. \emph{Acceptors} vote. \emph{Learners} deliver the sequence of decided requests. A client is also a learner. A \emph{value}, the unit decided by consensus, is a list of requests: a single request, or several with batching (Section~\ref{sec:opt}).
+
+The system is asynchronous: there is no bound on message delays or on process speeds. Processes fail by crashing and do not recover; all state is in memory. Processes communicate by UDP messages, encoded as JSON, which the network may delay, reorder, duplicate and lose. A learner may start after decisions have been made.
+
+Every request has a unique identifier (client id, sequence number). The protocol must guarantee:
+\begin{itemize}
+  \item \emph{Validity:} a learner only learns requests submitted by a client.
+  \item \emph{Integrity:} a learner learns each request at most once.
+  \item \emph{Total order:} of any two learners, the sequence learned by one is a prefix of the other's.
+  \item \emph{Liveness:} if a majority of acceptors and at least one proposer are alive, every learner eventually learns every request.
+\end{itemize}
+The first three are safety properties and must hold under any timing. Timeouts are used for liveness only.
+
+% =====================================================================
+\section{Single-Value Consensus: Synod}\label{sec:synod}
+\subsection{Rounds and Acceptor Rules}
+A round is a pair $[k, p]$, where $p$ is the proposer's identifier, compared lexicographically. Rounds of different proposers never tie, and a proposer increases $k$ to obtain a higher round. Since identifiers start at 1, $[0,0]$ denotes ``no round''.
+
+An acceptor keeps the highest round it promised, \code{rnd}, and the last value it accepted with its round, \code{v_val} and \code{v_rnd}. It follows two rules:
+\begin{itemize}
+  \item on \textsc{1a} with round $c$: if $c > \code{rnd}$, set $\code{rnd} = c$ and reply \textsc{1b} with (\code{rnd}, \code{v_rnd}, \code{v_val});
+  \item on \textsc{2a} with round $c$ and value $v$: if $c \ge \code{rnd}$, set $\code{rnd} = \code{v_rnd} = c$, $\code{v_val} = v$, and reply \textsc{2b}.
+\end{itemize}
+The strict inequality makes promises monotonic; the non-strict one lets an acceptor accept in the round it promised.
+
+\subsection{Proposer Rules}
+A proposer sends \textsc{1a} to all acceptors and waits for \textsc{1b} from a majority. If any reply reports an accepted value, it must propose the value with the highest \code{v_rnd}; otherwise it proposes its own. It adopts the value but keeps its own round. It then sends \textsc{2a}, and a majority of \textsc{2b} for that round means the value is decided.
+
+Each acceptor is counted once per round, because the network duplicates messages. The majority is tested with equality, so that each step is taken exactly once: a late \textsc{1b} cannot trigger a second \textsc{2a}, possibly with another value, in the same round.
+
+\subsection{Safety}
+If $v$ is decided in round $r$, a majority $Q$ accepted $(r, v)$. Any later round $r' > r$ needs promises from a majority $Q'$, and $Q \cap Q' \ne \emptyset$. An acceptor in the intersection accepted $(r, v)$ before promising $r'$, since afterwards it would have ignored round $r$; it therefore reports $v$. By induction on the rounds between $r$ and $r'$, the value with the highest reported round is $v$, so round $r'$ proposes $v$. The argument uses neither time nor the number of proposers.
+
+\subsection{No Negative Acknowledgements}
+An acceptor silently ignores what it rejects. A proposer that does not gather a majority before a deadline retries with the next round. The deadline has a random component so that competing proposers do not retry in lockstep. Waiting is always done on the receive call with a timeout, never by sleeping, so that a waiting process keeps receiving.
+
+% =====================================================================
+\section{A Sequence of Instances: MultiPaxos}\label{sec:multi}
+An \emph{instance} is one position of the output sequence, and each instance is decided by its own Synod. Every message carries the instance number.
+
+\emph{Acceptors} keep \code{rnd}, \code{v_rnd} and \code{v_val} per instance; an instance never seen behaves as a fresh acceptor. Replies carry only the state of the instance concerned.
+
+\emph{Proposers} keep a queue of requests not yet decided. A proposer works on the lowest instance it does not know to be decided, proposing the first request of its queue. When that instance is decided, it removes the decided request from the queue \emph{by identifier}: if the decided value was adopted from another proposer, its own request stays for a later instance.
+
+\emph{Learners} keep decisions in a waiting room indexed by instance and deliver instance $i$ only after instances $0,\dots,i-1$. Since each message has its own delay, delivering on arrival would let two learners deliver in different orders. A learner also skips an identifier it already delivered. In the final design this check is only a safeguard: a proposer builds the value of instance $i$ only after it knows the values of all earlier instances and has removed their requests from its queue, and it ignores late duplicates of decided requests, so no request is decided in two instances. Should one be, all learners would skip it at the same position, preserving total order and integrity.
+
+Proposers also receive every decision. The deciding proposer sends it to the learners first and to the proposers afterwards. If it crashes in between, a proposer that knows the decision proves that every learner received it; otherwise the next proposer to run that instance adopts the same value and announces it again. Decisions also let proposers ignore late duplicates of requests already decided, which would otherwise consume an instance.
+
+% =====================================================================
+\section{Leader Election}\label{sec:leader}
+With several proposers active, rounds can pre-empt each other. We add a leader oracle in the style of $\Omega$~\cite{chandra1996}. Every proposer sends a heartbeat to all proposers every 50~ms. A proposer considers another one alive if it heard from it in the last 200~ms, and \emph{the leader is the alive proposer with the lowest identifier}. Only the leader starts instances and retries.
+
+Safety does not depend on the oracle. If two proposers believe they lead, for instance after a pause, each instance is still a complete Synod, so they can only delay each other.
+
+A follower can take over immediately, because it has received every request and every decision: its queue and its current instance are up to date. An instance left unfinished by the old leader is completed by the new one, whose Phase~1 reports any value already accepted there.
+
+The proposer's loop has two timers, the heartbeat and the retry deadline, both checked on every iteration, and it never blocks indefinitely: a blocked proposer would send no heartbeats and be suspected. The retry is not tied to a receive timeout, since heartbeats arrive continuously and the receive call seldom times out.
+
+% =====================================================================
+\section{Optimizations}\label{sec:opt}
+Each optimization is enabled by a flag, and all combinations are supported. Table~\ref{tab:msgs} lists the messages.
+
+\begin{table}[t]
+\caption{Messages of the protocol}\label{tab:msgs}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Message & From $\rightarrow$ to & Main fields \\
+\midrule
+\textsc{request} & client $\rightarrow$ proposers & id, value \\
+\textsc{1a} & leader $\rightarrow$ acceptors & inst, c\_rnd \\
+\textsc{1b} & acceptor $\rightarrow$ leader & inst, rnd, v\_rnd, v\_val \\
+\textsc{2a} & leader $\rightarrow$ acceptors & inst, c\_rnd, c\_val \\
+\textsc{2b} & acceptor $\rightarrow$ leader$^{a}$ & inst, v\_rnd, v\_val \\
+\textsc{decision} & leader $\rightarrow$ learners$^{b}$, prop. & inst, batch \\
+\textsc{heartbeat} & proposer $\rightarrow$ proposers & sender \\
+\textsc{catchup}$^{d}$ & learner, prop. $\rightarrow$ proposers & from, to \\
+\textsc{1a-all}$^{c}$ & leader $\rightarrow$ acceptors & from inst, c\_rnd \\
+\textsc{1b-all}$^{c}$ & acceptor $\rightarrow$ leader & rnd, accepted, upto \\
+\bottomrule
+\multicolumn{3}{@{}l}{$^{a}$also to the learners with \twoB.}\\
+\multicolumn{3}{@{}l}{$^{b}$not with \twoB.}\\
+\multicolumn{3}{@{}l}{$^{c}$only with \pone, replacing \textsc{1a} and \textsc{1b}.}\\
+\multicolumn{3}{@{}l}{$^{d}$answered with \textsc{decision} messages (Section~\ref{sec:loss}).}
+\end{tabular}
+\end{table}
+
+\subsection{Votes to the Learners (\twoB)}
+An acceptor that accepts a value sends its \textsc{2b} to the learners as well, before replying to the proposer. A learner counts the votes per (instance, round) in a \emph{set} of acceptor identifiers and considers the value decided when the set reaches a majority. Counting per round is required because votes of different rounds may carry different values. Using a set is required because messages are duplicated: a duplicated vote must not count twice, or a learner could deliver a value that was never decided. The decision then enters the same waiting room as before. The proposer still receives the votes and still informs the other proposers. This removes one message delay.
+
+\subsection{Phase~1 Ahead of Time (\pone)}
+As soon as a proposer becomes the leader, and before any request arrives, it executes Phase~1 once for \emph{all instances from its current one onward}, with a single round. An acceptor keeps the highest round promised for all instances, \code{all_rnd}; on a \textsc{1a-all} with a higher round it promises and replies with one \textsc{1b-all} listing every value it accepted in those instances. An empty list is still a promise. The leader merges the replies of a majority: for each reported instance it keeps the value with the highest \code{v_rnd}, which it must propose there; in the other instances it is free to propose its own requests. An acceptor accepts a \textsc{2a} only if its round is at least $\max(\code{all_rnd}, \code{rnd}[i])$.
+
+This is the Synod rule applied to many instances at once, so the safety argument of Section~\ref{sec:synod} holds per instance. Afterwards each request needs Phase~2 only, which removes two message delays. A retry, or regaining leadership, requires a new Phase~1 with a higher round, which also makes the acceptors refuse the previous leader.
+
+\emph{Bounded replies.} A leader that starts Phase~1 from an old instance, for example after a pause, would receive every value accepted since. The reply must fit in one datagram, and preferably in one packet, so an acceptor reports the instances in order up to a size limit (1300 bytes), always at least one, and adds the last instance up to which its report is complete. The leader uses its Phase~1 only up to the lowest such instance among the majority; beyond it, it runs Phase~1 again. Up to that point every acceptor of the majority reported all it accepted, which is what the Synod rule requires, and each Phase~1 covers at least one instance, so the leader progresses.
+
+\subsection{Batching}
+With batching, the value of an instance is the list of all the requests waiting in the leader's queue, in arrival order, up to a size limit. The leader never waits to fill a batch: a request arriving alone is proposed at once, so the latency of an isolated request is unchanged, and batches form because requests arrive while an instance is in flight. A learner delivers the requests of an instance in the order of the list, skipping identifiers already delivered, so the order remains the same everywhere. The acceptors are unchanged, as they never inspect a value. Without \pone{} a retry proposes the same batch. With \pone{} a retry runs Phase~1 again and proposes the reported value, or a fresh batch if no acceptor of the quorum reports one; this is safe, since a decided batch would have been reported.
+
+The size limit is 1300 bytes, so that every message carrying a batch fits in one network packet. A first limit of 8~kB led to fragmented datagrams, some of which were lost in a stress run (Section~\ref{sec:eval}); a datagram of several fragments is lost if any fragment is, and each recovery costs time (Section~\ref{sec:loss}), so batches are kept below the fragmentation threshold. This limit bounds the throughput (Section~\ref{sec:eval}). With the default 64-byte values this is 13 requests per instance.
+
+% =====================================================================
+\section{Message Loss and Late Learners}\label{sec:loss}
+When the network loses messages, Phase~1 and Phase~2 messages are already covered: the leader gathers no majority and retries (Section~\ref{sec:synod}). Three other losses block progress, and each is handled by repeating information that already exists, on a timer.
+
+\emph{Lost requests.} A request that reaches no proposer is never proposed, and occupies a slot of its client's window for ever. A client therefore sends again, every 0.2~s, each of its requests that is still not delivered. Proposers ignore a request that is in their queue or already decided, and learners skip a request delivered before, so retransmission cannot violate integrity.
+
+\emph{Lost decisions and late learners.} Every proposer keeps a log of the decisions it knows, from its own majorities and from the \textsc{decision} messages of others. Every 0.1~s a learner checks whether it is stuck: either decisions wait behind a gap, or it delivered nothing since the previous check. If so, it sends \textsc{catchup} to all proposers with the first instance it misses and, if there is a gap, the last. A proposer answers with ordinary \textsc{decision} messages for the requested instances found in its log, one instance per message and at most 30 per request. The absence of progress must be a trigger on its own, because the last decision of a run may be the lost one, in which case no gap ever appears; it also makes a learner that starts late request everything from instance 0, with no additional mechanism. A proposer never starts an instance because it was asked: an idle learner asks too.
+
+\emph{Lagging proposers.} A follower that misses a decision would, once leader, re-run every instance it does not know. A proposer therefore tracks the highest instance it knows to be decided and, while its current instance is lower, sends \textsc{catchup} to the other proposers. If no live proposer knows the instance, the leader runs it even with an empty queue: Phase~1 reports any value accepted by an acceptor of the majority, which is adopted and decided; if the majority reports none, the leader proposes the empty list, which decides no request and lets the learners move past the instance.
+
+\emph{Safety.} A retransmitted request was submitted by a client. A catch-up answer is taken only from the log of decisions. A gap is filled by a regular Paxos instance, whose Phase~1 precedes any proposal. The timers only determine when a message is repeated.
+
+% =====================================================================
+\section{Evaluation}\label{sec:eval}
+\subsection{Setup}
+The system runs in a virtual machine (Ubuntu 24.04) on a simulated network, one host per process, with a one-way delay $d = 5$~ms. Correctness tests add 2~ms of jitter and 1\% duplicated messages, and the loss tests drop 2\% of the messages. Unless stated otherwise there are 2 clients, 2 proposers, 3 acceptors and 2 learners, and values of 64 bytes. A client keeps at most $W$ requests outstanding (its \emph{window}) and submits a new one when one of its own is delivered.
+
+\subsection{Correctness and Recovery}
+The provided test suite checks validity, integrity (exactly-once), agreement on the order, liveness, and, after a fault, that learners never go more than 1~s without delivering. Table~\ref{tab:tests} summarizes the results. Faults include the crash of an acceptor, of a proposer, of two successive leaders, and a leader paused for 2~s that then resumes unaware. The loss tests drop 2\% of all messages, in one case combined with the crash of two successive leaders and all three optimizations, and one test starts a learner when half of the requests are delivered. The final code passed the complete suite of 21 tests in six consecutive runs; the longest interruption after a fault was 0.40~s, of which about 0.2~s is the failure detection time. The test with loss and leader crashes passed 26 times out of 26, with interruptions between 0.20 and 0.40~s.
+
+We added 17 harder tests: 5\% loss, runs of 6000 requests, leader crashes and pauses under loss with every pair of optimizations, and late learners under loss. All pass, with a longest interruption of 0.55~s. They were needed: a first version of the recovery, without catch-up among proposers, passed the official tests 13 times out of 13 but showed interruptions of up to 0.91~s in the longer runs.
+
+\begin{table}[t]
+\caption{Test results (at least three runs each)}\label{tab:tests}
+\centering
+\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Test set & Passed & Longest stall \\
+\midrule
+Synod & 2 / 2 & -- \\
+MultiPaxos & 4 / 4 & 0.05 s \\
+Leader election & 6 / 6 & 0.25 s \\
+Two optimizations & 13 / 13 & 0.35 s \\
+Three optimizations & 18 / 18 & 0.30 s \\
+All, with loss and late learner & 21 / 21 & 0.40 s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Latency in Message Delays}
+With one client and $W = 1$, on a network without jitter, the median latency in multiples of $d$ counts the messages a value needs in sequence. Table~\ref{tab:hops} shows that each configuration is within 0.12~$d$ of its theoretical value: \textsc{request}, \textsc{1a}, \textsc{1b}, \textsc{2a}, \textsc{2b}, \textsc{decision} without optimization; no \textsc{decision} with \twoB; no \textsc{1a}/\textsc{1b} with \pone. Batching does not change the path of a value.
+
+\begin{table}[t]
+\caption{Median latency, one client, $W=1$ (range of six runs)}\label{tab:hops}
+\centering
+\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Configuration & Expected & Measured \\
+\midrule
+No optimization & 6 $d$ & 6.04--6.12 $d$ \\
+\twoB & 5 $d$ & 5.03--5.09 $d$ \\
+\pone & 4 $d$ & 4.02--4.08 $d$ \\
+All three & 3 $d$ & 3.02--3.05 $d$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Latency Against Throughput}
+Fig.~\ref{fig:sweep} shows one run per window size $W \in \{1, 2, 4, \dots, 128\}$ for each configuration, with 1~ms of jitter and links limited to 10~Mbit/s.
+
+\emph{Without batching} the curves are vertical: the throughput is about 46 requests/s without optimization and with \twoB, and about 87 requests/s with \pone, for every $W$. The leader decides one instance at a time and an instance carries one request. An instance takes two round trips, or one with \pone, so the instance rate is fixed by the network delay. A larger window only makes more requests wait in the leader's queue, and the latency grows in proportion: with $2W$ outstanding requests it is about $2W$ divided by the throughput (e.g., $16/45.4$~s $\approx 69\,d$ for $W = 8$, as measured). \twoB{} shortens the path to the learners but not the leader's cycle, so the throughput is unchanged.
+
+\emph{With batching} the curves show a knee and a wall. From $W = 1$ to $W = 16$ the throughput grows about ninefold, from 46 to 424 requests/s, while the median latency only rises from 8.6 to 12.2~$d$: the more requests wait, the more one instance carries. Beyond $W = 16$ the batches are full (13 requests, one packet), the throughput stays near 440 requests/s, and additional requests only wait. The wall is below 13 times the instance rate. We attribute this to the rate limit: full batches make 1.3~kB messages, which the leader sends to every acceptor, learner and proposer over its 10~Mbit/s link; consistently, a run with four clients and no rate limit reached 624 requests/s with batching alone. With all three optimizations the latency starts at 4.4~$d$ and the throughput reaches about 684 requests/s, 15 times that of the unoptimized protocol.
+
+In the reference setting of the test suite ($W = 8$, 2~ms jitter, no rate limit), the throughput is 49 requests/s without optimization, 98 with \pone, 376 with batching and 755 with all three (medians of six runs).
+
+\emph{Fragmentation.} Before loss recovery was added, a stress run with 4000-byte values, which do not fit in one packet, did not terminate: 3 to 5 requests out of 600 were never delivered, in four runs with and without optimizations, while runs with 1300-byte values completed. We later traced the losses to the virtual machine rather than to the emulated links: its kernel input queue holds 1000 packets and overflows when bursts of fragments arrive. In a run without jitter we counted 763 dropped packets, and none with 64-byte values. The 1300-byte limit is therefore more conservative than loss-free runs require, and it sets the throughput wall: with all three optimizations and $W = 32$, the submitted code reached 684 and 689 requests/s in two runs, while a copy with an 8000-byte limit reached about 1000 requests/s with every request delivered. A much larger limit is not a remedy with a fixed retry timeout: with 60\,000 bytes and $W = 128$, sending one batch took longer than the timeout and the run stalled.
+
+\begin{figure}[t]
+\centering
+\IfFileExists{figures/sweep.pdf}{\includegraphics[width=\linewidth]{figures/sweep.pdf}}{\fbox{\parbox{0.9\linewidth}{\centering figures/sweep.pdf missing}}}
+\caption{Median latency against throughput, one point per window size $W$ from 1 to 128 (truncated at 60~$d$).}\label{fig:sweep}
+\end{figure}
+
+% =====================================================================
+\section{Limitations and Future Work}\label{sec:limits}
+\emph{No negative acknowledgements.} A new leader whose round is lower than its predecessor's discovers it by successive timeouts, raising its round by one each time. Reporting the highest round seen would shorten recovery.
+
+\emph{One instance at a time.} The instance rate is bounded by the round-trip time, and a batch by one packet. Running several instances concurrently is a further option~\cite{chandra2007}.
+
+\emph{Fixed timeouts.} The retry timeout is fixed at 50 to 100~ms, tuned to the test network (5~ms per hop). With 50~ms per hop, a round trip takes 100~ms, every attempt times out before the replies arrive, and no request was decided (0 of 100). Safety is unaffected. A timeout that doubles on each retry and is reset after a decision, or one derived from the measured round-trip time, would restore liveness.
+
+\emph{Unbounded state.} Acceptors, proposers and learners never discard the state of old instances.
+
+\emph{Unbounded state} also includes the proposers' log of decisions, which is what makes catch-up possible.
+
+\emph{A residual loss scenario.} Without \pone, a new leader does not probe instances beyond the highest decision it knows. If the previous leader decided its last instance and crashed, and the new leader lost both that decision and the requests it contained, and a learner lost the decision as well, no live process knows the instance and that learner waits. With \pone{} the new leader's Phase~1 reports the value. The scenario needs three specific losses around a crash and was never observed; a Phase~1 probe by a leader that receives an unanswerable \textsc{catchup} would close it.
+
+\emph{Large payloads.} A request larger than one packet is fragmented and lost more often; it is retransmitted until delivered, at a cost in latency.
+
+% =====================================================================
+\section{Conclusion}
+We built atomic broadcast with Paxos incrementally and verified it against crashes of acceptors and leaders. Two optimizations reduce the latency of a value from six to three message delays without weakening safety: both are instances of the same rule, that a value possibly decided must be re-proposed. Batching then raises the throughput by an order of magnitude at nearly the same latency, and timer-driven repetition of existing information (retransmitted requests, pulled decisions) restores liveness under message loss without touching the safety argument. The main lesson is the separation between safety and timing: several timing bugs encountered during development, including a proposer starting thousands of rounds per second, slowed the system but never produced a wrong decision. A second lesson is that the official tests were not enough: the defects reported here, fragmented messages dropped by an overflowing input queue, an oversized Phase~1 reply, and a recovery time close to the bound, appeared only in longer runs or with larger values.
+
+\begin{thebibliography}{00}
+\bibitem{defago2004} X. D\'efago, A. Schiper, and P. Urb\'an, ``Total order broadcast and multicast algorithms: Taxonomy and survey,'' \emph{ACM Comput. Surv.}, vol.~36, no.~4, pp.~372--421, Dec. 2004.
+\bibitem{flp1985} M. J. Fischer, N. A. Lynch, and M. S. Paterson, ``Impossibility of distributed consensus with one faulty process,'' \emph{J. ACM}, vol.~32, no.~2, pp.~374--382, Apr. 1985.
+\bibitem{lamport1998} L. Lamport, ``The part-time parliament,'' \emph{ACM Trans. Comput. Syst.}, vol.~16, no.~2, pp.~133--169, May 1998.
+\bibitem{lamport2001} L. Lamport, ``Paxos made simple,'' \emph{ACM SIGACT News}, vol.~32, no.~4, pp.~51--58, Dec. 2001.
+\bibitem{chandra1996} T. D. Chandra, V. Hadzilacos, and S. Toueg, ``The weakest failure detector for solving consensus,'' \emph{J. ACM}, vol.~43, no.~4, pp.~685--722, Jul. 1996.
+\bibitem{chandra2007} T. D. Chandra, R. Griesemer, and J. Redstone, ``Paxos made live: An engineering perspective,'' in \emph{Proc. 26th ACM Symp. Principles of Distributed Computing (PODC)}, 2007, pp.~398--407.
+\end{thebibliography}
+
+\end{document}
