@@ -30,9 +30,11 @@ Each optimization is behind its own flag, and all three combine.
 
 ## Results
 
-All tests pass, in at least three runs each:
+Each development stage passed its test set, in at least three runs each. The
+code in this repository is the final stage, checked by the last set
+(`scripts/test.py bonus`, 21 tests):
 
-| Test set | Passed | Longest stall |
+| Stage's test set | Passed | Longest stall |
 |---|---|---|
 | Synod | 2 / 2 | – |
 | MultiPaxos | 4 / 4 | 0.05 s |
